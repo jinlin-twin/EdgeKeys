@@ -8,9 +8,9 @@ using System.IO;
 using System.Diagnostics;
 using System.Collections.Generic;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1.0")]
 [assembly: System.Reflection.AssemblyProduct("EdgeKeys")]
 
 static class Native {
@@ -35,24 +35,49 @@ static class Native {
         public int pad1,pad2;
     }
     [DllImport("user32")] static extern uint SendInput(uint n,Input[] inputs,int size);
-    public static bool Send(Keys[] keys) {
-        var list=new Input[keys.Length*2];
-        for(int i=0;i<keys.Length;i++){
-            int vk=(int)keys[i];
-            var item=new Input{type=1,data=new Keyboard{keyAndScan=(uint)vk,flags=(uint)((vk>=33&&vk<=46)||vk==91||vk==111?1:0)}};
-            list[i]=item;
-            item.data.flags|=2;
-            list[list.Length-1-i]=item;
-        }
+    [DllImport("user32")] static extern uint MapVirtualKey(uint key,uint mode);
+    static Input Event(Keys key,bool up){
+        uint vk=(uint)key;
+        bool extended=key==Keys.RControlKey||key==Keys.RMenu||key==Keys.RWin||key==Keys.LWin||
+            (vk>=33&&vk<=46)||vk==111||(vk>=173&&vk<=179);
+        uint scan=MapVirtualKey(vk,0)&255;
+        bool sided=(vk>=160&&vk<=165)||vk==91||vk==92;
+        return new Input{type=1,data=new Keyboard{
+            keyAndScan=(scan<<16)|(sided?0:vk),
+            flags=(sided?8u:0u)|(extended?1u:0u)|(up?2u:0u)}};
+    }
+    public static bool Release(Keys[] keys){
+        var list=new Input[keys.Length];
+        for(int i=0;i<keys.Length;i++)list[i]=Event(keys[keys.Length-1-i],true);
         return SendInput((uint)list.Length,list,Marshal.SizeOf(typeof(Input)))==list.Length;
+    }
+    public static bool Send(Keys[] keys,bool tap){
+        var list=new Input[keys.Length*(tap?2:1)];
+        for(int i=0;i<keys.Length;i++){
+            list[i]=Event(keys[i],false);
+            if(tap)list[list.Length-1-i]=Event(keys[i],true);
+        }
+        int sent=(int)SendInput((uint)list.Length,list,Marshal.SizeOf(typeof(Input)));
+        if(sent==list.Length)return true;
+        int down=Math.Min(sent,list.Length-sent);
+        if(down>0)Release(new List<Keys>(keys).GetRange(0,down).ToArray());
+        return false;
     }
 }
 
+enum Trigger { Tap, Hold, Lock }
 static class Config {
     public static bool English=System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName!="zh";
     public static string T(string zh,string en){return English?en:zh;}
-    public static readonly Keys[] Mods={Keys.ControlKey,Keys.Menu,Keys.ShiftKey,Keys.LWin};
-    public static readonly string[] Names={"Ctrl","Alt","Shift","Win"};
+    public static readonly Keys[] Mods={Keys.LControlKey,Keys.LMenu,Keys.LShiftKey,Keys.LWin,Keys.RControlKey,Keys.RMenu,Keys.RShiftKey,Keys.RWin};
+    public static readonly string[] Names={"Ctrl","Alt","Shift","Win","RCtrl","RAlt","RShift","RWin"};
+    public static Trigger[] Modes=new Trigger[5];
+    public static string ModeName(Trigger mode){
+        return mode==Trigger.Hold?T("长按","Hold"):mode==Trigger.Lock?T("锁定","Lock"):T("单击","Tap");
+    }
+    public static string ModifierName(int i){
+        return (i<4?T("左","L "):T("右","R "))+Names[i%4];
+    }
     public static readonly Dictionary<string,Keys> MainKeys=new Dictionary<string,Keys>();
     public static string[] Slots={"Ctrl+C","Ctrl+V","Ctrl+Z"};
     public static int Position=500,Edge=0;
@@ -74,7 +99,12 @@ static class Config {
                 if(!int.TryParse(lines[1],out edge)||edge<0||edge>3||
                    !int.TryParse(lines[2],out pos)||pos<0||pos>1000)return;
                 var valid=new List<string>();
-                for(int i=3;i<lines.Length;i++)if(Parse(lines[i])!=null)valid.Add(lines[i]);
+                for(int i=3;i<lines.Length;i++){
+                    var fields=lines[i].Split('|');
+                    if(Parse(fields[0])==null)continue;
+                    if(fields.Length==2)Modes[valid.Count]=fields[1]=="Hold"?Trigger.Hold:fields[1]=="Lock"?Trigger.Lock:Trigger.Tap;
+                    valid.Add(fields[0]);
+                }
                 if(valid.Count>0)Slots=valid.ToArray();
                 Edge=edge;Position=pos;return;
             }
@@ -88,27 +118,33 @@ static class Config {
     public static Keys[] Parse(string s){
         var parts=s.Split('+');
         var keys=new List<Keys>();
-        for(int i=0;i<parts.Length-1;i++){
+        for(int i=0;i<parts.Length;i++){
             int m=Array.IndexOf(Names,parts[i]);
+            if(m<0&&i==parts.Length-1)break;
             if(m<0||keys.Contains(Mods[m]))return null;
             keys.Add(Mods[m]);
         }
+        if(keys.Count==parts.Length)return keys.ToArray();
         Keys k;
         if(!MainKeys.TryGetValue(parts[parts.Length-1],out k))return null;
         keys.Add(k);
         return keys.ToArray();
     }
-    public static bool Save(string[] slots){
+    public static bool Save(string[] slots,Trigger[] modes=null){
+        modes=modes??Modes;
         try{
             Directory.CreateDirectory(Path.GetDirectoryName(file));
             var lines=new List<string>{English?"Glass1-en":"Glass1-zh",Edge.ToString(),Position.ToString()};
-            lines.AddRange(slots);
+            for(int i=0;i<slots.Length;i++)lines.Add(slots[i]+"|"+modes[i]);
             File.WriteAllLines(file,lines);
-            Slots=slots;
+            Slots=slots;Modes=modes;
             return true;
         }catch(Exception){MessageBox.Show(T("无法保存设置，请检查本地应用数据目录的权限。","Could not save settings. Check write access to local app data."),"EdgeKeys");return false;}
     }
     public static string Label(string s){
+        int modifier=Array.IndexOf(Names,s);
+        if(modifier>=0)return ModifierName(modifier);
+        if(s.Contains("+")&&Array.IndexOf(Names,s.Substring(s.LastIndexOf('+')+1))>=0)return s;
         switch(s){
             case "Ctrl+C":return Config.T("复制","Copy"); case "Ctrl+V":return Config.T("粘贴","Paste"); case "Ctrl+Z":return Config.T("撤销","Undo");
             case "Ctrl+X":return Config.T("剪切","Cut"); case "Ctrl+A":return Config.T("全选","All"); case "Ctrl+S":return Config.T("保存","Save");
@@ -176,71 +212,101 @@ class KeyList:ComboBox {
     }
 }
 class Editor:Form {
-    CheckBox[,] mods=new CheckBox[5,4];
-    ComboBox[] keys=new ComboBox[5];
+    readonly Modifier[,] mods=new Modifier[5,8];
+    readonly KeyList[] keys=new KeyList[5],modes=new KeyList[5];
+    readonly SmoothLabel hint=new SmoothLabel();
+    readonly KeyList language=new KeyList();
+    bool ready;
+    static string T(string zh,string en){return Config.T(zh,en);}
+    void LabelAt(string text,int x,int y,int w){
+        Controls.Add(new SmoothLabel{Text=text,Bounds=new Rectangle(x,y,w,28)});
+    }
+    void Pick(KeyList c,int x,int y,int w){
+        c.DropDownStyle=ComboBoxStyle.DropDownList;
+        c.Bounds=new Rectangle(x,y,w,31);c.DropDownHeight=280;Controls.Add(c);
+    }
     public Editor(){
-        Text=Config.T("轻键  ·  快捷键设置","EdgeKeys  ·  Shortcut settings"); FormBorderStyle=FormBorderStyle.FixedDialog;
-        MaximizeBox=MinimizeBox=false; StartPosition=FormStartPosition.CenterScreen;
-        AutoScaleMode=AutoScaleMode.Dpi; AutoScaleDimensions=new SizeF(96,96);
-        Font=TypeStyle.Body; BackColor=Color.FromArgb(245,247,249);
-        ForeColor=Color.FromArgb(32,44,51); ClientSize=new Size(514,408);
-        Controls.Add(new SmoothLabel{Text=Config.T("环形快捷键","Radial shortcuts"),Font=TypeStyle.Title,Bounds=new Rectangle(24,18,245,32)});
-        Controls.Add(new SmoothLabel{Text=Config.T("选择 1 至 5 个主键。选「不显示」即可隐藏该位置。","Choose 1–5 keys. Select “Hidden” to remove a shortcut."),Bounds=new Rectangle(26,53,475,25)});
-        for(int i=0;i<5;i++){
-            int y=90+i*49;
-            Controls.Add(new SmoothLabel{Text="0"+(i+1),Bounds=new Rectangle(26,y,36,33)});
-            for(int j=0;j<4;j++){
-                var b=mods[i,j]=new Modifier{Text=Config.Names[j],Appearance=Appearance.Button,TextAlign=ContentAlignment.MiddleCenter,FlatStyle=FlatStyle.Flat,BackColor=Color.White,Bounds=new Rectangle(64+j*66,y,60,33)};
-                b.FlatAppearance.BorderColor=Color.FromArgb(206,214,217);
-
-                Controls.Add(b);
-            }
-            var c=keys[i]=new KeyList{DropDownStyle=ComboBoxStyle.DropDownList,Bounds=new Rectangle(335,y+1,152,30),MaxDropDownItems=14,IntegralHeight=false,DropDownHeight=300};
-            c.Items.Add(Config.T("不显示","Hidden"));
-            foreach(string name in Config.MainKeys.Keys)c.Items.Add(name);
-            int row=i;
-            c.SelectedIndexChanged+=delegate{
-                for(int j=0;j<4;j++){
-                    if(c.SelectedIndex==0)mods[row,j].Checked=false;
-                }
-            };
-            Controls.Add(c);
-        }
-        var language=new KeyList{DropDownStyle=ComboBoxStyle.DropDownList,Bounds=new Rectangle(358,17,130,30)};
-        language.Items.AddRange(new object[]{"简体中文","English"});
+        Text=T("轻键  ·  快捷键设置","EdgeKeys  ·  Shortcut settings");
+        FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=MinimizeBox=false;
+        StartPosition=FormStartPosition.CenterScreen;AutoScaleMode=AutoScaleMode.Dpi;
+        AutoScaleDimensions=new SizeF(96,96);Font=TypeStyle.Body;AutoScroll=true;
+        BackColor=Color.FromArgb(245,247,249);ForeColor=Color.FromArgb(32,44,51);
+        ClientSize=new Size(838,492);
+        Controls.Add(new SmoothLabel{Text=T("快捷键与触发方式","Shortcuts and triggers"),Font=TypeStyle.Title,Bounds=new Rectangle(23,16,410,34)});
+        LabelAt(T("语言","Language"),604,18,80);
+        Pick(language,686,17,128);language.Items.AddRange(new object[]{"简体中文","English"});
         language.SelectedIndex=Config.English?1:0;
-        Controls.Add(new SmoothLabel{Text=Config.T("语言","Language"),Bounds=new Rectangle(276,16,80,32)});
-        Controls.Add(language);
-        LoadKeys(Config.Slots);
-        var reset=new SmoothButton{BackColor=Color.White,Text=Config.T("恢复默认","Reset"),Bounds=new Rectangle(25,350,98,35)};
-        reset.Click+=delegate{LoadKeys(new[]{"Ctrl+C","Ctrl+V","Ctrl+Z"});};
-        var cancel=new SmoothButton{BackColor=Color.White,Text=Config.T("取消","Cancel"),DialogResult=DialogResult.Cancel,Bounds=new Rectangle(288,350,94,35)};
-        var save=new SmoothButton{Text=Config.T("保存","Save"),BackColor=Color.FromArgb(30,49,54),ForeColor=Color.White,FlatStyle=FlatStyle.Flat,Bounds=new Rectangle(392,350,96,35)};
-        save.Click+=delegate{
-            var slots=new List<string>();
-            for(int i=0;i<5;i++){
-                string s="";
-                for(int j=0;j<4;j++)if(mods[i,j].Checked)s+=Config.Names[j]+"+";
-                if(keys[i].SelectedIndex>0)slots.Add(s+keys[i].SelectedItem);
+        LabelAt(T("左右修饰键可单独或组合使用。主键选「无」且不选修饰键时，该行隐藏。","Use left or right modifiers alone or together. Leave both modifiers and key empty to hide a row."),24,53,795);
+        LabelAt(T("修饰键","Modifiers"),55,88,440);
+        LabelAt(T("主键（可选）","Optional key"),554,88,135);
+        LabelAt(T("触发方式","Trigger"),706,88,110);
+        for(int i=0;i<5;i++){
+            int y=119+i*44;
+            LabelAt("0"+(i+1),24,y+2,30);
+            for(int j=0;j<8;j++){
+                int m=(j%2)*4+j/2;
+                var b=mods[i,m]=new Modifier{Text=Config.ModifierName(m),Appearance=Appearance.Button,
+                    FlatStyle=FlatStyle.Flat,Bounds=new Rectangle(55+j*61,y,58,33)};
+                b.CheckedChanged+=delegate{UpdateHint();};Controls.Add(b);
             }
-            if(slots.Count==0){MessageBox.Show(this,Config.T("请至少选择一个主键。","Choose at least one key."));return;}
-            bool previous=Config.English;
-            Config.English=language.SelectedIndex==1;
-            if(Config.Save(slots.ToArray()))DialogResult=DialogResult.OK;
+            var c=keys[i]=new KeyList();Pick(c,554,y+1,142);
+            c.Items.Add(T("无","None"));
+            foreach(var k in Config.MainKeys.Keys)c.Items.Add(k);
+            c.SelectedIndexChanged+=delegate{UpdateHint();};
+            var t=modes[i]=new KeyList();Pick(t,706,y+1,108);
+            for(int j=0;j<3;j++)t.Items.Add(Config.ModeName((Trigger)j));
+            t.SelectedIndexChanged+=delegate{UpdateHint();};
+        }
+        hint.Bounds=new Rectangle(24,340,795,32);hint.ForeColor=Color.FromArgb(16,102,93);Controls.Add(hint);
+        LabelAt(T("单击发送一次。长按时按住，松开即释放。锁定后再点一次释放，切换窗口也会释放。","Tap sends once. Hold until mouse-up. Lock until the next click or a change of window."),24,372,795);
+        LabelAt(T("单键用右键拖动，多键拖动中心球。右键单击可释放按键并打开菜单。","Drag with the right button in single mode. Right-click to release keys and open the menu."),24,398,795);
+        var reset=new SmoothButton{BackColor=Color.White,Text=T("恢复默认","Reset"),Bounds=new Rectangle(24,438,104,35)};
+        reset.Click+=delegate{LoadKeys(new[]{"Ctrl+C","Ctrl+V","Ctrl+Z"},new Trigger[5]);};
+        var cancel=new SmoothButton{BackColor=Color.White,Text=T("取消","Cancel"),DialogResult=DialogResult.Cancel,Bounds=new Rectangle(606,438,98,35)};
+        var save=new SmoothButton{Text=T("保存","Save"),BackColor=Color.FromArgb(30,49,54),ForeColor=Color.White,Bounds=new Rectangle(716,438,98,35)};
+        save.Click+=delegate{
+            var slots=new List<string>();var actions=new List<Trigger>();
+            for(int i=0;i<5;i++){
+                string key=Row(i);if(key=="")continue;
+                slots.Add(key);actions.Add((Trigger)modes[i].SelectedIndex);
+            }
+            if(slots.Count==0){MessageBox.Show(this,T("请至少设置一个按键。","Set at least one key."));return;}
+            bool previous=Config.English;Config.English=language.SelectedIndex==1;
+            if(Config.Save(slots.ToArray(),actions.ToArray()))DialogResult=DialogResult.OK;
             else Config.English=previous;
         };
-        Controls.AddRange(new Control[]{reset,cancel,save}); AcceptButton=save; CancelButton=cancel;
+        Controls.AddRange(new Control[]{reset,cancel,save});AcceptButton=save;CancelButton=cancel;
+        LoadKeys(Config.Slots,Config.Modes);
     }
-    void LoadKeys(string[] values){
+    string Row(int i){
+        var parts=new List<string>();
+        for(int j=0;j<8;j++)if(mods[i,j].Checked)parts.Add(Config.Names[j]);
+        if(keys[i].SelectedIndex>0)parts.Add(keys[i].SelectedItem.ToString());
+        return string.Join("+",parts);
+    }
+    void UpdateHint(){
+        if(!ready)return;
+        int count=0;
         for(int i=0;i<5;i++){
-            var parts=(i<values.Length?values[i]:Config.T("不显示","Hidden")).Split('+');
-            for(int j=0;j<4;j++)mods[i,j].Checked=Array.IndexOf(parts,Config.Names[j])>=0;
-            keys[i].SelectedItem=parts[parts.Length-1];
+            modes[i].Enabled=Row(i)!="";
+            if(modes[i].Enabled)count++;
         }
+        hint.Text=count==0?T("请至少设置一个按键。","Choose at least one key."):
+            count==1?T("单键直达 · 悬停展开为整圆，直接左击或按住整圆即可触发，不弹出子菜单。","Single shortcut · Hover to reveal the full circle. Left-click or hold it directly. No submenu."):
+            T("环形菜单 · 当前 "+count+" 个快捷键。只保留一个时，悬停显示整圆，直接左击或按住即可触发。",
+              "Radial menu · "+count+" shortcuts. Keep just one to click or hold the full circle directly on hover.");
+    }
+    void LoadKeys(string[] values,Trigger[] actions){
+        ready=false;
+        for(int i=0;i<5;i++){
+            var parts=(i<values.Length?values[i]:"").Split('+');
+            for(int j=0;j<8;j++)mods[i,j].Checked=Array.IndexOf(parts,Config.Names[j])>=0;
+            keys[i].SelectedIndex=Math.Max(0,keys[i].Items.IndexOf(parts[parts.Length-1]));
+            modes[i].SelectedIndex=i<actions.Length?(int)actions[i]:0;
+        }
+        ready=true;UpdateHint();
     }
 }
-
-
 class DockBar:Form {
     [STAThread] static void Main(){
         bool first;
@@ -297,6 +363,7 @@ class DockBar:Form {
         return N.X!=0?new PointF(N.X<0?WidthD:0,p):new PointF(p,N.Y<0?HeightD:0);
     }
     void ResetDock(){
+        Unlock();rightDrag=false;
         work=Screen.PrimaryScreen.WorkingArea;
         moving=free=closing=false;pressed=hot=-1;progress=0;
         center=anchor=Docked();
@@ -331,7 +398,8 @@ class DockBar:Form {
             busy=false;closing=true;hot=pressed=-1;leave=-500;
             last=clock.ElapsedMilliseconds;timer.Interval=15;timer.Start();
         };
-        FormClosed+=delegate{timer.Dispose();menu.Dispose();};
+        FormClosing+=delegate{Unlock();};
+        FormClosed+=delegate{Unlock();timer.Dispose();menu.Dispose();};
     }
     protected override void WndProc(ref Message m){
         if(m.Msg==0x21){m.Result=(IntPtr)3;return;}
@@ -343,19 +411,51 @@ class DockBar:Form {
     }
     protected override void OnMouseMove(MouseEventArgs e){
         if(busy||closing)return;
-        if(pressed==Hub&&(e.Button&MouseButtons.Left)!=0&&(moving||Distance(Cursor.Position,down)>Px(4))){
+        if(pressed==Hub&&(e.Button&(rightDrag?MouseButtons.Right:MouseButtons.Left))!=0&&(moving||Distance(Cursor.Position,down)>Px(4))){
+            if(!moving&&!Unlock())return;
             moving=free=true;progress=0;anchor=center=Pointer();hot=-1;Draw();
         }
         Start();
     }
     int Hit(PointF p){
+        if(Count==1)return Distance(p,center)<=35&&progress>=.5f?0:-1;
         if(Distance(p,center)<=29)return Hub;
         if(progress>.72f)for(int i=0;i<Count;i++)if(Distance(p,dots[i])<=sizes[i])return i;
         return -1;
     }
+    int active=-1;
+    Keys[] held;
+    IntPtr owner;
+    bool rightDrag;
+    bool Unlock(){
+        if(active<0)return true;
+        if(!Native.Release(held))return false;
+        active=-1;held=null;return true;
+    }
+    void Fire(int index){
+        bool toggleOff=index==active;
+        if(!Unlock()||toggleOff){Draw();return;}
+        if(target==IntPtr.Zero||Native.GetForegroundWindow()!=target){Draw();return;}
+        var keys=Config.Parse(Config.Slots[index]);
+        bool tap=Config.Modes[index]==Trigger.Tap;
+        if(!Native.Send(keys,tap)){
+            pressed=-1;Capture=false;busy=true;timer.Stop();
+            MessageBox.Show(Config.T("系统未接收按键，请检查目标窗口权限。","Input blocked. Check the target window permissions."),"EdgeKeys");
+            busy=false;Start();return;
+        }
+        if(!tap){active=index;held=keys;owner=target;Start();}
+        Draw();
+    }
     protected override void OnMouseDown(MouseEventArgs e){
-        if(busy||closing||e.Button!=MouseButtons.Left)return;
-        down=Cursor.Position;pressed=Hit(Pointer());target=Native.GetForegroundWindow();
+        if(busy||closing)return;
+        down=Cursor.Position;
+        if(e.Button==MouseButtons.Right){
+            Unlock();rightDrag=Count==1;pressed=rightDrag?Hub:-1;
+            Start();Draw();return;
+        }
+        if(e.Button!=MouseButtons.Left)return;
+        pressed=Hit(Pointer());target=Native.GetForegroundWindow();
+        if(pressed>=0&&pressed<Count&&Config.Modes[pressed]==Trigger.Hold)Fire(pressed);
         Start();Draw();
     }
     void Release(){
@@ -375,24 +475,28 @@ class DockBar:Form {
     protected override void OnMouseUp(MouseEventArgs e){
         if(busy)return;
         if(e.Button==MouseButtons.Right){
-            Release();busy=true;outsideSince=0;
-            GetAsyncKeyState(1);
+            bool dragged=moving;rightDrag=false;Release();
+            if(dragged||!Unlock())return;
+            busy=true;outsideSince=0;GetAsyncKeyState(1);
             menu.Show(Cursor.Position);timer.Interval=15;timer.Start();return;
         }
         if(e.Button!=MouseButtons.Left)return;
         int i=pressed;
+        if(active>=0&&Config.Modes[active]==Trigger.Hold)Unlock();
         Release();
-        if(i>=0&&i<Count&&Hit(Pointer())==i&&target!=IntPtr.Zero&&target==Native.GetForegroundWindow()){
-            if(!Native.Send(Config.Parse(Config.Slots[i]))){
-                busy=true;timer.Stop();
-                MessageBox.Show(Config.T("系统未接收按键。请检查目标窗口是否以管理员身份运行。","Input blocked. Check whether the target app is running as administrator."),Config.T("轻键","EdgeKeys"));
-                busy=false;Start();
-            }
-        }
+        if(i>=0&&i<Count&&Config.Modes[i]!=Trigger.Hold&&Hit(Pointer())==i)Fire(i);
+    }
+    protected override void OnMouseCaptureChanged(EventArgs e){
+        base.OnMouseCaptureChanged(e);
+        if(!Capture&&active>=0&&Config.Modes[active]==Trigger.Hold){Unlock();Draw();}
     }
     void Tick(object sender,EventArgs args){
         long now=clock.ElapsedMilliseconds;
         float delta=Math.Min(45,now-last);last=now;
+        if(active>=0&&(owner!=Native.GetForegroundWindow()||
+            (Config.Modes[active]==Trigger.Hold&&(MouseButtons&MouseButtons.Left)==0))){
+            if(Unlock()){pressed=-1;Draw();}
+        }
         if(menu.Visible){
             Point cursor=Cursor.Position;
             bool over=menu.Bounds.Contains(cursor);
@@ -408,15 +512,15 @@ class DockBar:Form {
         if(closing){
             progress=Math.Max(0,progress-delta/185f);
             if(progress==0){
-                closing=false;free=false;center=anchor=Docked();timer.Stop();
+                closing=false;free=false;center=anchor=Docked();if(active<0)timer.Stop();
             }
             Draw();return;
         }
         if(moving){
-            if((MouseButtons&MouseButtons.Left)==0)Release();
+            if((MouseButtons&(rightDrag?MouseButtons.Right:MouseButtons.Left))==0){rightDrag=false;Release();}
             return;
         }
-        if(pressed>=0&&(MouseButtons&MouseButtons.Left)==0&&!Capture){pressed=-1;Draw();}
+        if(pressed>=0&&(MouseButtons&(rightDrag?MouseButtons.Right:MouseButtons.Left))==0&&!Capture){pressed=-1;Draw();}
         if(free){
             if(now<snap||pressed==Hub)return;
             float u=Clamp((now-snap)/310f);
@@ -427,22 +531,26 @@ class DockBar:Form {
         }
         PointF p=Pointer();
         int hit=Hit(p);
-        bool inside=hit>=0||(progress>0&&Distance(p,center)<120);
-        if(hit<0&&pressed<0&&(MouseButtons&MouseButtons.Left)!=0){closing=true;return;}
+        bool inside=Count==1?Distance(p,center)<(progress>0?49:34):hit>=0||(progress>0&&Distance(p,center)<120);
+        if(pressed>=0&&pressed<Count)inside=true;
+        if(progress>0&&hit<0&&pressed<0&&(MouseButtons&MouseButtons.Left)!=0){closing=true;return;}
         if(inside)leave=now;
         bool expand=inside||now-leave<280;
         float next=pressed==Hub?progress:Clamp(progress+delta/(expand?315f:-235f));
         if(next!=progress||hit!=hot||(hit>=0&&Distance(lightPoint,p)>2)){
             progress=next;hot=hit;lightPoint=p;Draw();
         }
-        if(progress==0&&!expand&&pressed<0)timer.Stop();
-        else timer.Interval=progress==1&&inside?30:15;
+        if(progress==0&&!expand&&pressed<0&&active<0)timer.Stop();
+        else timer.Interval=progress==0&&active>=0?45:progress==1&&inside?30:15;
     }
     static float Spring(float t){
         float a=t-1;
         return 1+a*a*(2.32f*a+1.32f);
     }
     void LayoutDrops(){
+        if(Count==1){
+            center=Add(anchor,N,free?0:34*Spring(progress));return;
+        }
         bool ring=Count>3;
         center=Add(anchor,N,ring?116*Spring(progress):0);
         for(int i=0;i<Count;i++){
@@ -527,12 +635,26 @@ class DockBar:Form {
     void PaintDrops(Graphics g){
         g.SmoothingMode=SmoothingMode.AntiAlias;
         g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        if(Count==1){
+            Glass(g,center,pressed==0?32:34,hot==0||active==0,true);
+            if(progress>.38f){
+                var ink=White((int)(255*Clamp((progress-.38f)*3)));
+                string key=Config.Slots[0];
+                string title=key.Contains("+")?key:Config.Label(key);
+                Caption(g,title,new PointF(center.X,center.Y-7),14,54,ink,true);
+                Caption(g,active==0?Config.T("已按下","Down"):Config.ModeName(Config.Modes[0]),
+                    new PointF(center.X,center.Y+11),11,49,ink,true);
+            }else DrawHandle(g);
+            if(active==0)Mark(g,center,30);
+            return;
+        }
         if(progress>0&&progress<1)for(int i=0;i<Count;i++)Neck(g,center,dots[i],sizes[i]);
         for(int i=0;i<Count;i++){
             PointF p=dots[i];float r=sizes[i];
             if(r<3)continue;
-            bool on=hot==i;
+            bool on=hot==i||active==i;
             Glass(g,p,r*(pressed==i?.93f:on?1.045f:1),on,false);
+            if(active==i)Mark(g,p,r-4);
             int opacity=(int)(255*Clamp((progress-.43f)*3));
             if(opacity==0)continue;
             string key=Config.Slots[i],label=Config.Label(key);
@@ -548,6 +670,14 @@ class DockBar:Form {
             }
         }
         Glass(g,center,28,hot==Hub,true);
+        DrawHandle(g);
+        if(active>=0)Mark(g,center,24);
+    }
+    static void Mark(Graphics g,PointF p,float radius){
+        if(radius<2)return;
+        using(var pen=new Pen(Color.White,2.6f))g.DrawEllipse(pen,Circle(p,radius));
+    }
+    void DrawHandle(Graphics g){
         PointF icon=Add(center,N,free?0:14*(Count>3?1-Clamp(progress*5):1));
         using(var b=new SolidBrush(Color.White))
             for(int i=-1;i<=1;i++){
@@ -588,7 +718,3 @@ class DockBar:Form {
         }
     }
 }
-
-
-
-
