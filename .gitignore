@@ -1,0 +1,11 @@
+*.exe
+*.pdb
+*.tmp
+*.user
+*.log
+settings.txt
+.vs/
+bin/
+obj/
+.codebase-memory/
+SHA256SUMS.txt
